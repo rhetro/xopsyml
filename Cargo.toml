@@ -1,0 +1,21 @@
+[package]
+name = "xopsyml"
+version = "0.1.0"
+edition = "2021"
+authors = ["Rhetro <rhetro@rhetroxc.com>"]
+description = "A high-performance, structural pattern-matching DSL for YAML. Perform declarative diagnostics and surgical in-place updates with zero-allocation."
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/rhetro/xopsyml"
+readme = "README.md"
+keywords = ["yaml", "serde", "pattern-matching", "dsl", "macro"]
+categories = ["data-structures", "encoding", "rust-patterns"]
+
+[dependencies]
+serde_yaml = "0.9"
+
+[dev-dependencies]
+criterion = "0.5"
+
+[[bench]]
+name = "extreme_benchmark"
+harness = false
