@@ -1,54 +1,71 @@
-# Xopsyml 🩺📄
+# xopsyml
 
-**The Diagnostic Prism for YAML in Rust.**
+`xopsyml` is a declarative structural pattern matching DSL (`macro_rules!`-only) for inspecting and mutating `serde_yaml::Value` trees in Rust with zero heap allocation during traversal.
 
-> *"Don't parse. Recognize."*
+Standard Rust pattern matching struggles with dynamic, nested YAML—often devolving into nested `if let` chains or borrow-checker conflicts (`E0499`/`E0502`) when extracting multiple mutable references from the same container. `xopsyml` resolves this via a **Two-Phase Evaluation & Disjoint Pointer-Relay Architecture**, supporting multi-`&mut` extraction, YAML complex keys, and linear skip-search (`[.., pat]`) with flat `O(N)` macro expansion.
 
-Xopsyml is a high-performance, structural pattern-matching DSL designed to perform instant diagnostics and surgical mutations on `serde_yaml::Value`. 
+> **Relationship to `xopsy`:** Unlike [`xopsy`](https://github.com/rhetro/xopsy) (a pure-safe CPS JSON matcher for single-target mutable focus), `xopsyml` targets YAML's dynamic `Mapping`/`Sequence` model with arbitrary skip-search (`[.., pat]`) and safe simultaneous multi-`&mut` extraction from a single container.
 
-Standard Rust pattern matching struggles with the dynamic, nested nature of YAML, often resulting in "Option Hell" or triggering strict borrow checker errors (E0499/E0502) when attempting to extract multiple mutable references. Xopsyml solves this through a breakthrough **Two-Phase Pointer-Relay Architecture**, allowing you to describe the expected shape and extract variables in a single, declarative breath with **zero-allocation** and **zero runtime borrow-checking overhead**.
+## Design Philosophy & Architecture
 
-## ⚡ Features
+```text
+Phase 1: __xopsyml_eval_pat!   -> Pure boolean validation (immutable borrow, flat AST)
+              │
+              ▼  (match == true)
+Phase 2: scope!  -> 100% safe Rust immutable binding (`&Value`)
+         focus!  -> Two-Stage Disjoint Pointer-Relay:
+                    Stage 1: Single container borrow collects all target pointers/indices
+                             + strict non-aliasing verification (fail-fast panic on duplicate key)
+                    Stage 2: Batch `&mut Value` materialization with zero parent re-borrowing
+```
 
-* **Zero-Allocation Traversal:** Traverses massive YAML trees using raw pointer offsets and stack-based string comparisons. No temporary `Value` allocation on the heap.
-* **Lexical CPS (Continuation-Passing Style):** Capture inner variables cleanly with `?var` syntax, making them instantly available in your success block.
-* **Strict E0499/E0502 Evasion:** Extract multiple mutable references from deep within a YAML structure simultaneously. 
-* **1 focus! = 1 Root Node:** Guarantees safe multi-mutable extraction within a single structural region.
-* **Flat AST (O(N) Compilation):** Macro expansion is strictly linear. Deeply nested YAML shapes will not bloat your compile times.
+* **Zero Allocation Traversal:** All intermediate pointer/index collection uses compile-time-sized stack arrays (`[*mut Value; N]` / `[usize; N]`), performing zero heap allocations.
+* **100% Safe `scope!`:** Immutable matching (`scope!`) contains zero `unsafe` blocks.
+* **Miri-Sound `focus!`:** Mutable matching (`focus!`) acquires each parent container's mutable borrow once (`Mapping::iter_mut()` / `Vec::as_mut_ptr()`), enforces strict non-aliasing across all captured targets, and materializes disjoint `&mut Value` bindings without ever re-borrowing the parent—eliminating aliasing UB and Stacked/Tree Borrows provenance invalidation.
 
-## 📐 Shape Language Specification
+## Installation
 
-Xopsyml uses a highly intuitive, YAML-like syntax to define the "Shape" you want to match. 
+Add `xopsyml` and `serde_yaml` to your `Cargo.toml`:
 
-### Key Patterns
-* `literal`: Strict equality match (e.g., `10`, `"worker"`).
-* `ident`: Flexible scalar match. Accepts YAML's ambiguous scalars (`yes`, `no`, `on`, `off`, numeric-like strings) and stringified idents automatically.
-* `true` / `false` / `null`: Flexible scalar match. Handles boolean/null types and their stringified YAML equivalents automatically.
-* `{ ... }`: Object (Mapping) shape match.
-* `?var`: Wildcard capture. Binds the matching `&Value` (or `&mut Value`) to the variable `var` in the current scope.
-* `_`: Pure wildcard. Matches anything, no capture.
+```toml
+[dependencies]
+xopsyml = "0.1.1"
+serde_yaml = "0.9"
+```
 
-### Array Patterns
-* `[ pat1, pat2 ]`: Exact position match.
-* `[ .., pat ]`: Prefix-skip match. Scans linearly until `pat` is found.
-* `[ .. ]`: Arbitrary sequence match (Prefix match for arrays).
-* `[]`: Empty array match.
+## Shape Language Specification
 
-### Map Patterns
-* `{ key1: pat1, key2: pat2 }`: Partial match. Succeeds if the map contains these keys matching the respective patterns. Other keys are ignored.
-* `{}`: Empty map or prefix match.
+### Scalar & Wildcard Patterns
 
-### Semantics
-* **Silent Mismatch:** If a Shape does not match (missing keys, type mismatch, array out of bounds), `scope!` and `focus!` silently fail and bypass the `$ok` block.
-* **1 `focus!` = 1 Root Node:** You can extract multiple mutable references within the same node hierarchy, but you cannot extract mutable references from completely divergent branches in a single `focus!` macro.
+* `literal`: Strict equality check (e.g., `10`, `"worker"`).
+* `ident`: Flexible scalar match against the stringified identifier (e.g., `active`, `error`).
+* `true` / `false` / `null`: Matches native YAML bool/null values as well as their stringified equivalents (`"true"`, `"false"`, `"null"`).
+* `?var`: Wildcard capture—binds `&Value` (`scope!`) or `&mut Value` (`focus!`) to `var`.
+* `_`: Pure wildcard (matches any value without capturing).
 
-## 🔨 Usage
+### Sequence (Array) Patterns
+
+* `[]`: **Strict empty sequence match** (`seq.is_empty()`). Does **not** match non-empty sequences.
+* `[ .. ]`: **Arbitrary sequence match** (matches any sequence, including empty).
+* `[ pat1, pat2 ]`: **Prefix positional match** (matches elements at indices `0`, `1`, ...; trailing elements are ignored).
+* `[ .., pat ]`: **Skip-search match** (linearly scans forward for the first element matching `pat` and any remaining sub-patterns; trailing elements after the final matched pattern are ignored).
+
+### Mapping Patterns
+
+* `{ key1: pat1, key2: pat2 }`: **Partial mapping match** (succeeds if the mapping contains entries matching each key/value pattern; additional keys are ignored). Supports YAML complex keys (e.g., `{ { "role": "admin" }: { level: 99 } }`).
+* `{}`: Matches any mapping.
+
+### Semantics & Safety Contracts
+
+- **Silent Mismatch:** If a shape does not match, `scope!` and `focus!` silently skip the `=> { ... }` block without panicking.
+* **Fail-Fast Aliasing Guard (`focus!`):** Attempting to match the same mapping entry twice within a single `focus!` mapping pattern (e.g., `{ host: ?a, host: ?b }` or `{ a: { x: ?p }, a: { y: ?q } }`) panics immediately with `Xopsyml Aliasing Error` rather than producing aliased `&mut Value` references.
+
+## Usage
 
 ### 1. `scope!` (Immutable Diagnostic)
-Find and extract data from deeply nested structures without boilerplate.
 
 ```rust
-use serde_yaml::{Value, from_str};
+use serde_yaml::{from_str, Value};
 use xopsyml::scope;
 
 let yaml = r#"
@@ -59,18 +76,18 @@ spec:
         active: true
         port: 8080
 "#;
-let mut doc: Value = from_str(yaml).unwrap();
+let doc: Value = from_str(yaml).unwrap();
 
 let mut active_port = 0;
 scope!(doc, {
     spec: {
         template: {
             containers: [
-                .., // Skip items until match
-                { 
+                ..,
+                {
                     name: "proxy",
                     active: true,
-                    port: ?port_val // Capture!
+                    port: ?port_val
                 }
             ]
         }
@@ -78,13 +95,14 @@ scope!(doc, {
 } => {
     active_port = port_val.as_i64().unwrap();
 });
+
+assert_eq!(active_port, 8080);
 ```
 
-### 2. `focus!` (Mutable Surgery)
-Locate a specific node and mutate it. Mutation overhead is structurally identical to immutable reads.
+### 2. `focus!` (Multi-Mutable Surgery)
 
 ```rust
-use serde_yaml::{Value, from_str};
+use serde_yaml::{from_str, Value};
 use xopsyml::focus;
 
 let yaml = r#"
@@ -93,6 +111,7 @@ clusters:
     nodes:
       - role: "worker"
         id: "us-east-worker-01"
+        weight: 10
 "#;
 let mut doc: Value = from_str(yaml).unwrap();
 
@@ -103,62 +122,38 @@ focus!(doc, {
             region: "us-east",
             nodes: [
                 ..,
-                { role: "worker", id: ?node_id } // Capture mutable ref
+                { role: "worker", id: ?node_id, weight: ?weight }
             ]
         }
     ]
 } => {
-    *node_id = Value::String("us-east-worker-02".into()); // Mutate directly
+    *node_id = Value::String("us-east-worker-02".into());
+    *weight = Value::Number(20.into());
 });
+
+assert_eq!(doc["clusters"][0]["nodes"][0]["id"], Value::String("us-east-worker-02".into()));
+assert_eq!(doc["clusters"][0]["nodes"][0]["weight"], Value::Number(20.into()));
 ```
 
-## 🧠 Architecture: Two-Phase Pointer-Relay
+## Benchmarks
 
-Xopsyml achieves its speed and bypasses the borrow checker via a unique two-phase expansion.
+Measured on AMD Ryzen 5 7430U (6C/12T, 16GB DDR4-3200):
 
-```text
-┌──────────────────────────────────┐
-│ Phase 1: eval_pat!               │ ← Pure boolean evaluation
-│ (No variable binding)            │ ← AST remains completely flat
-└────────────────┬─────────────────┘
-                 │ Match == true
-                 ▼
-        [ Raw Pointer Relay ]        
-                 │
-                 ▼
-┌──────────────────────────────────┐
-│ Phase 2: bind_pat!               │ ← Unsafe materialization (&mut)
-│ (Absolute success assumed)       │ ← ?var bindings are instantiated
-└────────────────┬─────────────────┘
-                 │
-                 ▼
-        [ User's $ok Block ]         ← Executed exactly once
-```
+* **100,000-Item Sequence (`cargo test --release --test performance -- --nocapture`):**
+  * Manual Traversal: `19.09 ms`
+  * `scope!`: `19.78 ms`
+  * `focus!`: **`18.53 ms`**
+* **1,000,000-Item Nested Sequence (`cargo bench`, Criterion, `sample_size = 10`):**
+  * Manual Traversal: `344.25 ms`
+  * `scope!`: `445.47 ms`
+  * `focus!`: `412.13 ms`
 
-*Raw Pointer Relay breaks the iterator borrow lock by storing only `*mut Value` during traversal, materializing `&mut Value` only after the loop ends.*
+*Note: In `extreme_benchmark`, `scope!` and `focus!` evaluate and bind two target fields (`value` and `secret_key`) across two phases (pure evaluation + disjoint binding) with zero heap allocations, maintaining strict `O(N)` scaling.*
 
-## 🚀 Benchmarks
+## Safety & Verification
 
-Xopsyml is not just a syntactic sugar; it is heavily optimized for zero-allocation structural queries. It performs at the exact same speed as highly-optimized, hand-written boilerplate, even at extreme scales.
-
-**1. Massive Array (100,000 items)**
-* Manual Traversal (Optimized `if let`): `30.15ms`
-* Xopsyml `scope!`: **`21.93ms`** *(Faster due to stack-based zero-allocation comparisons)*
-* Xopsyml `focus!`: **`21.69ms`**
-
-**2. Extreme Deep Nesting (1,000,000 items)**
-* Manual Traversal: `~500ms`
-* Xopsyml `scope!`: `~507ms`
-* Xopsyml `focus!`: `~507ms`
-
-*Both `scope!` and `focus!` maintain perfect O(N) scaling, even at 1,000,000 elements.*
-
-## 🔒 Safety & Guarantees
-
-* **100% Safe Public API:** All public macros (`scope!`, `focus!`) expose a safe interface to the user.
-* **Encapsulated Unsafe:** Unsafe code is fully encapsulated inside the binding phase and guarded by strict internal invariants.
-* **Zero Allocation:** No heap allocations are performed during traversal or matching.
-* **No User-Triggered Panics:** A `Trust boundary violated` panic indicates an internal macro bug, never a user error or bad YAML data.
+* **100% Safe Public API:** `scope!` contains zero `unsafe` blocks; `focus!` encapsulates all pointer materialization behind single-borrow disjoint collection and runtime alias checks.
+* **Miri Verified:** Multi-mutable mapping/sequence extraction, nested captures, duplicate-key aliasing panics, and strict `[]` matching are verified under Miri (`Stacked Borrows` and `Tree Borrows`).
 
 ## License
 
@@ -168,4 +163,3 @@ This project is licensed under either of
 * MIT license ([LICENSE-MIT](LICENSE-MIT) or [http://opensource.org/licenses/MIT](http://opensource.org/licenses/MIT))
 
 at your option.
-
